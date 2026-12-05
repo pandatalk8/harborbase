@@ -1,0 +1,13 @@
+HarborBase is an independent management plane built around open-source services.
+It is not an official Supabase product and does not fork or redistribute Supabase
+Studio. It launches the following upstream container images without modifying
+their source. Upstream code and images retain their own licenses and notices.
+
+PostgreSQL: https://www.postgresql.org/about/licence/
+Supabase Auth (GoTrue): https://github.com/supabase/auth (MIT)
+PostgREST: https://github.com/PostgREST/postgrest (MIT)
+Supabase Edge Runtime: https://github.com/supabase/edge-runtime (MIT)
+
+Deployment configuration was informed by the Supabase self-hosting documentation:
+https://supabase.com/docs/guides/self-hosting
+https://github.com/supabase/supabase/tree/master/docker

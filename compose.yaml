@@ -1,0 +1,38 @@
+name: harborbase
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: harborbase-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${HB_DATABASE_PASSWORD:?Run python3 scripts.py init first}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    networks: [harborbase]
+    ports: ["127.0.0.1:56832:5432"]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U postgres]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  dashboard:
+    profiles: [container]
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      HB_CONTAINER: '1'
+      HB_DATABASE_PASSWORD: ${HB_DATABASE_PASSWORD}
+      HB_DATA_DIR: ${HB_DATA_DIR:?Set absolute data directory}
+      HB_PUBLIC_URL: ${HB_PUBLIC_URL:-http://localhost:5680}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HB_DATA_DIR}:${HB_DATA_DIR}
+    ports: ["127.0.0.1:5680:5680"]
+    networks: [harborbase]
+volumes:
+  postgres:
+networks:
+  harborbase:
+    name: harborbase

@@ -1,0 +1,10 @@
+{
+  "name": "harborbase-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "bin": {"hb": "bin/hb.mjs"},
+  "scripts": {"dev": "python3 scripts.py dev", "up": "python3 scripts.py up", "test": ".venv/bin/pytest tests -v", "check": "node --check web/app.js && node --check bin/hb.mjs && .venv/bin/python -m compileall -q server"},
+  "engines": {"node": ">=22"}
+}
