@@ -15,7 +15,7 @@
 需要 Docker、Docker Compose、Python 3.13 或 3.14、Node.js 22+。
 
 ```bash
-git clone https://github.com/mrbear1024/harborbase.git
+git clone https://github.com/pandatalk8/harborbase.git
 cd harborbase
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.lock

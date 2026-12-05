@@ -9,7 +9,7 @@
 端口 5680 为管理端，56832 为 PostgreSQL，均默认只绑定本机。项目服务另外分配随机本机端口。当前全局资源名称固定，一台 Docker 主机只支持一套 HarborBase 安装。
 
 ```bash
-git clone https://github.com/mrbear1024/harborbase.git
+git clone https://github.com/pandatalk8/harborbase.git
 cd harborbase
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.lock
