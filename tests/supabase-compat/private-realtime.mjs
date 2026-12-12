@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const [primary, peer] = JSON.parse(readFileSync(0, 'utf8'));
@@ -15,6 +15,7 @@ const nonce = randomUUID().slice(0, 8);
 const topic = `parity-private-${nonce}`;
 const clients = new Set();
 const results = [];
+const subscriptionUpdates = new WeakMap();
 
 function app(target, key = target.publishable || target.anon, extra = {}) {
   const client = createClient(target.url, key, { ...options, ...extra });
@@ -37,13 +38,18 @@ function until(promise, description, limit = timeout) {
 
 async function join(channel) {
   let lastStatus = 'No subscription response';
+  const updates = [];
+  subscriptionUpdates.set(channel, updates);
   try {
     await until(new Promise((resolve, reject) => {
       channel.subscribe((status, error) => {
         lastStatus = error ? `${status}: ${error.message}` : status;
+        const cause = error?.cause;
+        const reason = typeof cause?.code === 'number' ? undefined : cause?.reason;
+        updates.push({ status, reason });
         if (status === 'SUBSCRIBED') {
           resolve();
-        } else if (status === 'CHANNEL_ERROR' && error?.cause?.reason) {
+        } else if (status === 'CHANNEL_ERROR' && reason) {
           reject(new Error(lastStatus));
         }
       });
@@ -62,6 +68,34 @@ function broadcast(channel, event, value) {
   return channel.send({ type: 'broadcast', event, payload: { value } });
 }
 
+function fingerprint(token) {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+function watchTransport() {
+  const authFrames = [];
+  let socket;
+  class Transport extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      socket = this;
+    }
+
+    send(data) {
+      if (typeof data === 'string') {
+        const frame = JSON.parse(data);
+        const [, , channel, event, payload] = Array.isArray(frame)
+          ? frame : [null, null, frame.topic, frame.event, frame.payload];
+        if ((event === 'phx_join' || event === 'access_token') && typeof payload?.access_token === 'string') {
+          authFrames.push({ socket: this, channel, event, token: fingerprint(payload.access_token) });
+        }
+      }
+      super.send(data);
+    }
+  }
+  return { Transport, authFrames, current: () => socket };
+}
+
 async function createMember(target, admin, name, canWrite, enrolled = true) {
   const email = `realtime-${nonce}-${name}@example.com`;
   const password = `Test-${randomUUID()}!`;
@@ -71,10 +105,11 @@ async function createMember(target, admin, name, canWrite, enrolled = true) {
       topic, user_id: user.id, may_broadcast: canWrite, may_track_presence: canWrite,
     }));
   }
-  const client = app(target);
+  const transport = watchTransport();
+  const client = app(target, undefined, { realtime: { timeout, transport: transport.Transport } });
   const { session } = ok(await client.auth.signInWithPassword({ email, password }));
   await client.realtime.setAuth(session.access_token);
-  return { client, user, jwt: session.access_token };
+  return { client, user, jwt: session.access_token, transport };
 }
 
 function safeDetail(error) {
@@ -105,6 +140,59 @@ async function denied(channel, reason) {
 
 async function quietPeriod(ms = 850) {
   await new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function waitFor(check, description, limit = 2 * timeout) {
+  const deadline = performance.now() + limit;
+  while (performance.now() < deadline) {
+    const value = check();
+    if (value) return value;
+    await quietPeriod(50);
+  }
+  throw new Error(description);
+}
+
+function dropTransport(transport) {
+  const socket = transport.current();
+  assert.equal(socket?.readyState, WebSocket.OPEN, 'The test socket was not connected before the interruption');
+  socket.close(4000, 'test interruption');
+  return socket;
+}
+
+async function expectRejoin(member, channel, expected) {
+  const updates = subscriptionUpdates.get(channel);
+  const offset = updates.length;
+  const oldSocket = dropTransport(member.transport);
+  const result = await waitFor(() => {
+    const socket = member.transport.current();
+    if (socket === oldSocket || socket.readyState !== WebSocket.OPEN) return;
+    return updates.slice(offset).find(update =>
+      update.status === 'SUBSCRIBED' || (update.status === 'CHANNEL_ERROR' && update.reason));
+  }, 'The SDK did not report a join result on a new socket');
+  if (expected === 'SUBSCRIBED') assert.equal(result.status, expected, result.reason);
+  else {
+    assert.equal(result.status, 'CHANNEL_ERROR', 'The revoked member rejoined the private channel');
+    assert.match(result.reason, expected);
+  }
+}
+
+async function refreshOnSocket(member) {
+  const socket = member.transport.current();
+  assert.equal(socket?.readyState, WebSocket.OPEN);
+  const { session } = ok(await member.client.auth.refreshSession());
+  assert.ok(session.access_token !== member.jwt, 'Auth did not issue a different access JWT');
+  const token = fingerprint(session.access_token);
+  await waitFor(() => member.transport.authFrames.some(frame => frame.socket === socket
+    && frame.channel === `realtime:${topic}` && frame.event === 'access_token' && frame.token === token),
+    'The SDK did not send the refreshed access JWT on the existing socket');
+  member.jwt = session.access_token;
+  return { socket, token };
+}
+
+async function revokeMember(admin, member) {
+  const rows = ok(await admin.from('parity_private_members').delete()
+    .eq('topic', topic).eq('user_id', member.user.id).select('user_id'));
+  assert.equal(rows.length, 1, 'The fixture did not revoke exactly one membership');
 }
 
 const admin = app(primary, primary.service);
@@ -200,6 +288,82 @@ try {
     const foreign = app(primary, primary.publishable || primary.anon, { accessToken: async () => peerOwner.jwt });
     await foreign.realtime.setAuth(peerOwner.jwt);
     await denied(privateChannel(foreign), /signature|jwtsignererror|invalidtoken|invalid (?:token|jwt)/i);
+  });
+
+  async function deliverToReader(value) {
+    assert.equal(await broadcast(ownerChannel, 'private-message', value), 'ok');
+    await waitFor(() => received.primary.includes(value), `Reader did not receive ${value}`);
+  }
+
+  await record('Private channel reconnect: member access and read-only restrictions are preserved', async () => {
+    assert.ok(primaryJoined, 'The authorized control channels did not join');
+    await Promise.all([
+      expectRejoin(owner, ownerChannel, 'SUBSCRIBED'),
+      expectRejoin(reader, readerChannel, 'SUBSCRIBED'),
+    ]);
+    await deliverToReader('after-reconnect');
+    assert.equal(await ownerChannel.track({ marker: 'owner-reconnected' }), 'ok');
+    await waitFor(
+      () => Object.values(readerChannel.presenceState()).flat().some(entry => entry.marker === 'owner-reconnected'),
+      'Reader did not receive Presence after reconnect',
+    );
+    await until(Promise.all([
+      broadcast(readerChannel, 'unauthorized-write', 'reader-reconnected'),
+      readerChannel.track({ marker: 'reader-reconnected' }),
+    ]), 'Read-only operations after reconnect did not terminate', timeout + 1000);
+    await quietPeriod(2000);
+    assert.ok(!received.owner.includes('reader-reconnected'), 'Read-only Broadcast was delivered after reconnect');
+    assert.ok(!presence.includes('reader-reconnected'), 'Read-only Presence was delivered after reconnect');
+    await deliverToReader('reader-control-after-denials');
+  });
+
+  await record('Private channel refresh: a new JWT preserves access and is used on reconnect', async () => {
+    assert.ok(primaryJoined, 'The authorized control channels did not join');
+    const { socket, token } = await refreshOnSocket(reader);
+    await deliverToReader('after-token-refresh');
+    assert.ok(reader.transport.current() === socket, 'The socket changed during token refresh');
+    await expectRejoin(reader, readerChannel, 'SUBSCRIBED');
+    assert.ok(reader.transport.authFrames.some(frame => frame.socket === reader.transport.current()
+      && frame.channel === `realtime:${topic}` && frame.event === 'phx_join' && frame.token === token),
+      'The rejoin did not use the refreshed access JWT');
+    await deliverToReader('after-refresh-and-reconnect');
+  });
+
+  await record('Private channel reconnect: a revoked member is refused on a new socket', async () => {
+    const revoked = await createMember(primary, admin, 'revoked-before-rejoin', false);
+    const channel = privateChannel(revoked.client);
+    const delivered = [];
+    channel.on('broadcast', { event: 'private-message' }, ({ payload }) => delivered.push(payload.value));
+    try {
+      await join(channel);
+      await deliverToReader('before-reconnect-revocation');
+      await waitFor(() => delivered.includes('before-reconnect-revocation'), 'Revocation fixture did not receive its initial broadcast');
+      await revokeMember(admin, revoked);
+      await expectRejoin(revoked, channel, permissionDenied);
+      await deliverToReader('after-reconnect-revocation');
+      await quietPeriod();
+      assert.ok(!delivered.includes('after-reconnect-revocation'), 'Revoked member received a broadcast after rejoin was denied');
+    } finally {
+      await channel.unsubscribe();
+    }
+  });
+
+  await record('Private channel refresh: a revoked member loses access on the existing socket', async () => {
+    await deliverToReader('before-live-revocation');
+    const systemErrors = [];
+    readerChannel.on('system', {}, event => {
+      if (event.status === 'error') systemErrors.push(event.message);
+    });
+    const updateOffset = subscriptionUpdates.get(readerChannel).length;
+    await revokeMember(admin, reader);
+    await refreshOnSocket(reader);
+    await waitFor(() => systemErrors.some(message => permissionDenied.test(message)),
+      'The refreshed channel did not report a permission error');
+    await waitFor(() => subscriptionUpdates.get(readerChannel).slice(updateOffset).some(update => update.status === 'CLOSED'),
+      'The revoked channel stayed open after refresh');
+    assert.equal(await broadcast(ownerChannel, 'private-message', 'after-live-revocation'), 'ok');
+    await quietPeriod(2000);
+    assert.ok(!received.primary.includes('after-live-revocation'), 'Revoked member received a broadcast after refresh');
   });
 } catch (error) {
   results.push({ name: 'Private channel: prepare project users', result: 'fail', detail: safeDetail(error) });

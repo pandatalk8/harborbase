@@ -12,7 +12,7 @@ from compare import HERE, ROOT, local_url, reference, run
 
 def harborbase_pair(base, fixture):
     token = (ROOT / '.data/admin-token').read_text().strip()
-    with httpx.Client(base_url=local_url(base), headers={'Authorization': 'Bearer ' + token}, timeout=75, trust_env=False) as client:
+    with httpx.Client(base_url=local_url(base), headers={'Authorization': 'Bearer ' + token}, timeout=180, trust_env=False) as client:
         def call(method, path, payload=None):
             response = client.request(method, '/api' + path, json=payload)
             if response.is_error:
@@ -79,16 +79,17 @@ def main():
     args = parser.parse_args()
     fixture = (HERE / 'private-realtime.sql').read_text()
     targets = {
-        'supabase': reference_pair(args.supabase_cli, args.reference_dir, args.peer_dir, fixture),
-        'harborbase': harborbase_pair(args.harborbase_url, fixture),
+        'supabase': (reference_pair, (args.supabase_cli, args.reference_dir, args.peer_dir, fixture)),
+        'harborbase': (harborbase_pair, (args.harborbase_url, fixture)),
     }
     pass_all = True
-    for name, projects in targets.items():
+    for name, (prepare, params) in targets.items():
+        projects = prepare(*params)
         for project in projects:
             wait_for_fixture(project)
-        results = json.loads(run(['node', str(HERE / 'private-realtime.mjs')], stdin=json.dumps(projects), timeout=360))
+        results = json.loads(run(['node', str(HERE / 'private-realtime.mjs')], stdin=json.dumps(projects), timeout=420))
         print(json.dumps({'target': name, 'results': results}, ensure_ascii=False), flush=True)
-        pass_all &= len(results) == 7 and all(item['result'] == 'pass' for item in results)
+        pass_all &= len(results) == 11 and all(item['result'] == 'pass' for item in results)
     return 0 if pass_all else 1
 
 

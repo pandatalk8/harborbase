@@ -67,6 +67,21 @@
 
 HarborBase 新启用 Realtime 时曾在首次私有频道授权上返回 `MissingPartition`。启用流程现在在租户迁移完成后初始化 UTC 消息分区（前一天至后三天），后续由上游 Realtime 维护。策略安装需要数据库运维账号，项目 SQL 编辑器没有 `realtime` schema 的 DDL 权限。
 
+### 私有频道断线重连与令牌刷新
+
+2026-12-12 补测，**HarborBase 与 Supabase CLI 本地对照各通过 11/11 项**，包含原有 7 项授权用例和下表 4 项新增用例。两端沿用 `@supabase/supabase-js` 2.120.0 和同一套 RLS 策略。
+
+用例主动关闭测试客户端的 WebSocket，等待 SDK 自动建立新连接并重订阅原频道。令牌刷新用例显式调用 `auth.refreshSession()`，并检查当前连接的 `access_token` 消息与重新加入时的 `phx_join` 是否携带 Auth 签发的新 JWT。测试只在内存中比对令牌指纹。
+
+| 用例 | 两端实测结果 |
+| --- | --- |
+| 成员与只读成员断线重连 | 两者都自动重订阅。成员发送的 Broadcast 和 Presence 到达只读成员，只读成员发送的两类消息均未送达 |
+| 连接中刷新 JWT，随后断线重连 | 原连接继续收消息。重订阅使用新 JWT，重连后仍能收到广播 |
+| 撤销成员资格后断开 WebSocket | 自动重订阅收到明确的权限拒绝。授权对照订阅者仍能收到新广播，已撤权用户收不到 |
+| 撤销成员资格后在当前连接刷新 JWT | 频道发出权限错误并关闭，已撤权用户收不到后续广播 |
+
+Realtime 会缓存已连接客户端的频道权限，并在加入频道或收到新令牌时重新评估。此处验证了这两个触发时点。自然过期触发的自动刷新及长时间断网后的恢复待验证。参见 [Supabase Realtime 授权缓存](https://supabase.com/docs/guides/realtime/authorization#updating-rls-policies) 和 [令牌刷新协议](https://supabase.com/docs/guides/realtime/protocol#access-token-refresh)。
+
 ## 4. 尚待验证
 
 | 能力 | 当前证据与下一步 |
@@ -77,12 +92,12 @@ HarborBase 新启用 Realtime 时曾在首次私有频道授权上返回 `Missin
 | CLI / SQL 迁移 / 生成类型 | HarborBase `hb` 管理命令与 Supabase CLI 命令不同。需要选取真实应用的迁移目录和函数项目，验证能否应用、回滚、生成类型和重新部署 |
 | 扩展、连接池与导入 | PostgreSQL 主版本与扩展集合有差异。应测试常用扩展、直连 / 池化连接与 SQL dump 恢复 |
 | Storage 与 R2 | 本轮使用本地文件后端。R2 真实账户读写、断点续传、签名上传和文件一致性备份待验证 |
-| Realtime 授权与韧性 | 已验证私有频道的成员权限和跨项目隔离。断线重连、连接期间令牌刷新、权限撤销生效时间和跨项目 Postgres Changes 待验证 |
+| Realtime 授权与韧性 | 已验证频道隔离、自动重订阅、显式刷新 JWT，以及重连或刷新时重新判权。令牌自然过期与自动刷新、长时间断网恢复、跨项目 Postgres Changes 待验证 |
 | 函数发布和错误 | 覆盖 SDK 调用及请求转发。仍需验证公开 Webhook、二进制 / 流式响应、依赖和版本回退。函数与管理端共享域名时，网关过滤上游 Cookie 等敏感响应头，并给函数响应加沙箱策略 |
 
 ## 5. 兼容验收门槛
 
-兼容声明限定在本报告已验证的场景。完整应用迁移仍需验证真实 OAuth 和 R2 凭据、OAuth 浏览器和 SSR 会话、Storage 高级上传及 Realtime 重连行为。
+兼容声明限定在本报告已验证的场景。完整应用迁移仍需验证真实 OAuth 和 R2 凭据、OAuth 浏览器和 SSR 会话、Storage 高级上传及实际应用长时间断网后的恢复行为。
 
 至少迁移两个代表应用。一个覆盖 Auth、CRUD 和 Storage，另一个覆盖 Realtime 和 Edge Functions。保留原 SDK 调用，核对 SQL 迁移、类型生成、文件数据、域名切换和回滚。
 
@@ -115,4 +130,4 @@ R2 是可选数据后端，Supabase Storage API 负责认证、签名、权限�
   --supabase-cli /path/to/supabase
 ```
 
-沿用上述 `SUPABASE_JS_ENTRY`。脚本在 HarborBase 创建两个独立组织和项目，并在四个测试数据库中安装同一套 RLS 策略。输出按目标分组，命令在任何用例失败时返回非零。测试会创建临时用户和成员记录，请使用可丢弃的本地环境。
+沿用上述 `SUPABASE_JS_ENTRY`，使用 Node.js 22 或更新版本。脚本在 HarborBase 创建两个独立组织和项目，并在四个测试数据库中安装同一套 RLS 策略。一次运行覆盖 7 项基础授权和 4 项重连与刷新用例。输出按目标分组，命令在任何用例失败时返回非零。测试会创建临时用户和成员记录，请使用可丢弃的本地环境。
