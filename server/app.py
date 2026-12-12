@@ -344,6 +344,30 @@ def start_realtime(pid, cfg):
         pg(f'REVOKE ADMIN OPTION FOR supabase_realtime_admin FROM {role} CASCADE')
     if response.status_code not in {200, 201}:
         raise RuntimeError(f'Realtime tenant configuration failed (HTTP {response.status_code})')
+    # The self-host seed normally prepares this window before clients connect.
+    # With separate management credentials, initialize it after tenant migrations.
+    pg("""
+        SET TIME ZONE 'UTC';
+        DO $$
+        DECLARE
+            partition_day date;
+            partition_name text;
+        BEGIN
+            FOR day_offset IN -1..3 LOOP
+                partition_day := CURRENT_DATE + day_offset;
+                partition_name := 'messages_' || to_char(partition_day, 'YYYY_MM_DD');
+                IF to_regclass(format('realtime.%I', partition_name)) IS NULL THEN
+                    EXECUTE format(
+                        'CREATE TABLE IF NOT EXISTS realtime.%I PARTITION OF realtime.messages '
+                        'FOR VALUES FROM (%L) TO (%L)',
+                        partition_name, partition_day, partition_day + 1
+                    );
+                    EXECUTE format('ALTER TABLE realtime.%I OWNER TO supabase_realtime_admin', partition_name);
+                END IF;
+            END LOOP;
+        END
+        $$;
+    """, db=db)
 
 def provision(p):
     cfg, db = config(p), dbname(p['id'])

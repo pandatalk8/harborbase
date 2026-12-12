@@ -12,8 +12,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 
-def run(args, *, stdin=None):
-    return subprocess.run(args, input=stdin, text=True, check=True, capture_output=True, timeout=120).stdout
+def run(args, *, stdin=None, timeout=120):
+    return subprocess.run(args, input=stdin, text=True, check=True, capture_output=True, timeout=timeout).stdout
 
 
 def local_url(value):

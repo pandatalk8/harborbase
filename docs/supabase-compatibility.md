@@ -51,6 +51,22 @@
 
 新版密钥测试使用各目标自行签发的密钥。旧 JWT 格式仍覆盖在 Auth、REST、Storage 等用例中。
 
+### Realtime 私有频道授权
+
+2026-12-12 补测，HarborBase 与 Supabase CLI 本地对照各通过 7/7 项。沿用 `@supabase/supabase-js` 2.120.0，每端使用两个项目和各自签发的用户 JWT，在 `realtime.messages` 上安装同一套 RLS 策略。策略用 `realtime.topic()` 和 `auth.uid()` 校验频道成员资格，分别控制接收、发送 Broadcast 和发布 Presence。参见 [Supabase Realtime Authorization](https://supabase.com/docs/guides/realtime/authorization)。
+
+| 用例 | 预期 |
+| --- | --- |
+| 已授权成员 | 能加入频道，发送和接收 Broadcast，接收 Presence |
+| 只读成员 | 能加入并接收消息，发送 Broadcast、发布 Presence 和创建成员资格均无法生效 |
+| 已登录非成员 | SDK 收到明确的权限拒绝 |
+| 匿名用户 | SDK 收到明确的权限拒绝 |
+| 成员尝试加入另一频道 | SDK 收到明确的权限拒绝 |
+| 两项目使用同名私有频道 | 两边都收到自己的广播，任何一边都收不到对方的广播 |
+| 跨项目用户 JWT | 即使目标项目为该用户 ID 建立成员资格，也会拒绝对方项目签发的 JWT |
+
+HarborBase 新启用 Realtime 时曾在首次私有频道授权上返回 `MissingPartition`。启用流程现在在租户迁移完成后初始化 UTC 消息分区（前一天至后三天），后续由上游 Realtime 维护。策略安装需要数据库运维账号，项目 SQL 编辑器没有 `realtime` schema 的 DDL 权限。
+
 ## 4. 尚待验证
 
 | 能力 | 当前证据与下一步 |
@@ -61,12 +77,12 @@
 | CLI / SQL 迁移 / 生成类型 | HarborBase `hb` 管理命令与 Supabase CLI 命令不同。需要选取真实应用的迁移目录和函数项目，验证能否应用、回滚、生成类型和重新部署 |
 | 扩展、连接池与导入 | PostgreSQL 主版本与扩展集合有差异。应测试常用扩展、直连 / 池化连接与 SQL dump 恢复 |
 | Storage 与 R2 | 本轮使用本地文件后端。R2 真实账户读写、断点续传、签名上传和文件一致性备份待验证 |
-| Realtime 授权与韧性 | 覆盖公开频道和已登录用户的行变更。私有频道策略、跨项目订阅、断线重连与令牌刷新需追加 |
+| Realtime 授权与韧性 | 已验证私有频道的成员权限和跨项目隔离。断线重连、连接期间令牌刷新、权限撤销生效时间和跨项目 Postgres Changes 待验证 |
 | 函数发布和错误 | 覆盖 SDK 调用及请求转发。仍需验证公开 Webhook、二进制 / 流式响应、依赖和版本回退。函数与管理端共享域名时，网关过滤上游 Cookie 等敏感响应头，并给函数响应加沙箱策略 |
 
 ## 5. 兼容验收门槛
 
-主路径复测通过。后续在真实 OAuth / R2 凭据、OAuth 浏览器和 SSR 会话、Storage 高级上传、Realtime 私有频道及应用迁移全部完成前，兼容声明限定在本报告已验证的场景。
+兼容声明限定在本报告已验证的场景。完整应用迁移仍需验证真实 OAuth 和 R2 凭据、OAuth 浏览器和 SSR 会话、Storage 高级上传及 Realtime 重连行为。
 
 至少迁移两个代表应用。一个覆盖 Auth、CRUD 和 Storage，另一个覆盖 Realtime 和 Edge Functions。保留原 SDK 调用，核对 SQL 迁移、类型生成、文件数据、域名切换和回滚。
 
@@ -87,3 +103,16 @@ R2 是可选数据后端，Supabase Storage API 负责认证、签名、权限�
 ```
 
 先按 [兼容服务配置](supabase-services.md) 启用 PostgreSQL 逻辑复制，再运行命令。脚本读取现有本地管理员令牌，通过 stdin 将测试凭据传给 SDK，输出每端 JSON 结果。每次会创建新的 HarborBase 测试组织和项目。重复使用同一个已初始化的 Supabase 对照环境时加 `--skip-reference-fixture`。需要让 CI 在任一用例失败、阻塞或对照不完整时返回非零，请加 `--require-parity`。
+
+### 私有 Realtime 频道
+
+启动两个相互独立的 Supabase CLI 测试项目，ID 分别为 `harborbase-parity-ref` 和 `harborbase-parity-peer`。为两个项目配置不同端口，启用数据库、Auth、REST 和 Realtime。为第二个项目设置独立的 `auth.jwt_secret`。如果启用了非对称签名，也要用 `supabase gen signing-key` 生成独立的密钥文件并设置 `auth.signing_keys_path`。默认本地签名配置可能在两个项目间复用，无法验证跨项目 JWT 拒绝。
+
+```bash
+.venv/bin/python tests/supabase-compat/private_realtime.py \
+  --reference-dir /path/to/disposable-supabase \
+  --peer-dir /path/to/disposable-supabase-peer \
+  --supabase-cli /path/to/supabase
+```
+
+沿用上述 `SUPABASE_JS_ENTRY`。脚本在 HarborBase 创建两个独立组织和项目，并在四个测试数据库中安装同一套 RLS 策略。输出按目标分组，命令在任何用例失败时返回非零。测试会创建临时用户和成员记录，请使用可丢弃的本地环境。

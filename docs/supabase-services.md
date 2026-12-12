@@ -82,6 +82,8 @@ alter publication supabase_realtime add table public.notes;
 
 应用从原客户端创建 Realtime channel。每个启用项目单独运行上游 Realtime 容器，并使用该项目的 publication 和加后缀的复制槽。按实际启用项目数设置复制容量，观测空闲槽和 WAL 留存。40 个槽是示例配置，不能据此承诺承载 100 个活跃项目。收紧留存上限可能使长期离线的复制槽失效。
 
+私有频道由应用使用 `supabase.channel(topic, { config: { private: true } })` 加入。为项目数据库中的 `realtime.messages` 配置 RLS。通过 `realtime.topic()` 和 `auth.uid()` 检查频道成员资格，用 `SELECT` 策略控制接收，用 `INSERT` 策略控制发送 Broadcast 和发布 Presence。当前由 VPS 上的数据库运维账号执行这类策略迁移，HarborBase Dashboard 和 CLI 的普通项目 SQL 接口缺少 `realtime` schema 的 DDL 权限。策略示例见 [隔离测试 SQL](../tests/supabase-compat/private-realtime.sql) 和 [Supabase Realtime Authorization](https://supabase.com/docs/guides/realtime/authorization)。
+
 ## Cloudflare Tunnel 与 Access
 
 部署到自己的服务器时可以通过 Cloudflare Tunnel 对接 `127.0.0.1:5680`，将 `HB_PUBLIC_URL` 设成正式 HTTPS 地址。Cloudflare Access 可保护管理页面及 `/api/*`，应用的 `/p/*` 需要继续按项目 API 或 JWT 认证。针对公开 Auth 回调、对象下载和 Realtime WebSocket，检查是否被 Access 重定向或缓存规则拦截。按实际方案验证 Tunnel、回调和连接续期。参考 [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/) 和 [Access 的公开路径规则](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/)。
