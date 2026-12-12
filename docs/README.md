@@ -4,6 +4,9 @@ HarborBase 0.1.0 是适合可信管理员本地试用的自托管后端平台。
 
 | 目标 | 文档 |
 | --- | --- |
+| 补全产品需求、优先级、验收与目标设计 | [功能需求与设计补全稿](product-requirements-and-design.md) |
+| 核对 Supabase 高频能力及实际兼容差异 | [Supabase 兼容性验证](supabase-compatibility.md) |
+| 配置自定义 schema、API 密钥、Cloudflare R2 和 Realtime | [Supabase 兼容服务配置](supabase-services.md) |
 | 第一次安装并打开 Dashboard | [快速开始](quickstart.md) |
 | 从零实现用户私有笔记应用 | [基础教程](tutorial.md) |
 | 理解组件、数据模型与隔离机制 | [架构设计](architecture.md) |

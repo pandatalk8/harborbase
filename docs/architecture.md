@@ -1,6 +1,6 @@
 # 架构设计
 
-版本：0.1.0。本文分别说明已实现的设计、已知边界与后续方向，不将规划能力视为当前能力。
+版本基线为 0.1.0。兼容性迭代增加项目级 Storage 与 Realtime，详情见 [兼容服务配置](supabase-services.md)及[实测记录](supabase-compatibility.md)。
 
 ## 目标与约束
 
@@ -29,7 +29,9 @@ flowchart TB
   CP --> PG
 ```
 
-控制平面负责组织、项目、配置、受限令牌、审计和生命周期；数据平面处理应用用户认证、REST 查询及函数执行。两者运行在同一个 FastAPI 进程的不同路由中。
+控制平面负责组织、项目、配置、受限令牌、审计和生命周期。数据平面处理应用用户认证、REST 查询、函数执行、可选 Storage 和 Realtime。两者运行在同一个 FastAPI 进程的不同路由中。
+
+启用 Storage 后，每个项目使用独立容器、数据库登录角色与文件卷，或使用设置的 R2 bucket 作为底层存储。Realtime 使用项目级容器和 PostgreSQL 逻辑复制，复制槽以项目 ID 区分。应用 API、管理 API 和 Realtime 管理签名使用不同鉴权边界。浏览器的 WebSocket 通过项目路径代理至项目 Realtime 容器。
 
 ## 模块与源码
 

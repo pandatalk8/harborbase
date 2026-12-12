@@ -1,11 +1,21 @@
 name: harborbase
 services:
   db:
-    image: postgres:16-alpine
+    image: ${HB_DB_IMAGE:-postgres:16-alpine}
     container_name: harborbase-db
     restart: unless-stopped
     environment:
       POSTGRES_PASSWORD: ${HB_DATABASE_PASSWORD:?Run python3 scripts.py init first}
+    command:
+      - postgres
+      - -c
+      - wal_level=${HB_WAL_LEVEL:-replica}
+      - -c
+      - max_replication_slots=${HB_REPLICATION_SLOTS:-10}
+      - -c
+      - max_wal_senders=${HB_REPLICATION_SLOTS:-10}
+      - -c
+      - max_slot_wal_keep_size=${HB_MAX_SLOT_WAL_KEEP_SIZE:-1024MB}
     volumes:
       - postgres:/var/lib/postgresql/data
     networks: [harborbase]

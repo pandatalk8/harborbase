@@ -1,4 +1,5 @@
 """HarborBase control plane. Supabase Auth + PostgREST data plane."""
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -13,15 +14,18 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
 import psycopg
 from cryptography.fernet import Fernet
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from websockets.asyncio.client import connect as websocket_connect
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.getenv('HB_DATA_DIR', ROOT / '.data')).resolve()
@@ -36,6 +40,9 @@ CONTAINER = os.getenv('HB_CONTAINER') == '1'
 DB_HOST = 'harborbase-db' if CONTAINER else '127.0.0.1'
 DB_PORT = 5432 if CONTAINER else 56832
 IMAGES = {'auth': 'public.ecr.aws/supabase/gotrue:v2.199.0', 'rest': 'public.ecr.aws/supabase/postgrest:v14.18', 'edge': 'public.ecr.aws/supabase/edge-runtime:v1.80.0'}
+IMAGES['storage'] = 'public.ecr.aws/supabase/storage-api:v1.103.0'
+IMAGES['realtime'] = 'public.ecr.aws/supabase/realtime:v2.181.0'
+STORAGE_LIMIT = 50 * 1024 * 1024
 LOCK = threading.RLock()
 app = FastAPI(title='HarborBase Management API', version='0.1.0')
 
@@ -55,6 +62,11 @@ with store() as c:
     CREATE TABLE IF NOT EXISTS functions(id TEXT PRIMARY KEY,project_id TEXT REFERENCES projects(id),name TEXT,port INTEGER,created REAL,UNIQUE(project_id,name));
     CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY,actor TEXT,org_id TEXT,project_id TEXT,action TEXT,created REAL);
     ''')
+    function_columns = {row['name'] for row in c.execute('PRAGMA table_info(functions)')}
+    if 'verify_jwt' not in function_columns:
+        c.execute('ALTER TABLE functions ADD COLUMN verify_jwt INTEGER NOT NULL DEFAULT 1')
+    if 'privileged' not in function_columns:
+        c.execute('ALTER TABLE functions ADD COLUMN privileged INTEGER NOT NULL DEFAULT 0')
 (DATA / 'control.db').chmod(0o600)
 
 def one(query, args=()):
@@ -113,8 +125,8 @@ def project_for(request, pid, minimum='viewer'):
     access(a, p['org_id'], pid, minimum)
     return a, p
 
-def docker(*args, input=None, timeout=180, binary=False):
-    r = subprocess.run(['docker', *args], input=input, capture_output=True, timeout=timeout)
+def docker(*args, input=None, timeout=180, binary=False, env=None):
+    r = subprocess.run(['docker', *args], input=input, capture_output=True, timeout=timeout, env=env)
     if r.returncode:
         # Never return raw docker output: it may contain service credentials.
         raise RuntimeError('Container operation failed; inspect project health and local Docker logs')
@@ -135,16 +147,18 @@ def dbname(pid):
 def container_name(pid, kind):
     return f'harborbase-{pid}-{kind}'
 
-def run_service(name, image, env, port, command=(), mount=None):
+def run_service(name, image, env, port, command=(), mount=None, volume=None):
     existing = subprocess.run(['docker', 'inspect', name], capture_output=True)
     if existing.returncode == 0:
         docker('rm', '-f', name)
     args = ['run', '-d', '--name', name, '--label', 'harborbase.managed=true', '--network', 'harborbase', '--restart', 'unless-stopped', '--memory', '256m', '--cpus', '1', '--pids-limit', '128', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '-p', f'127.0.0.1::{port}']
-    for k, v in env.items():
-        args.extend(['-e', f'{k}={v}'])
+    for key in env:
+        args.extend(['-e', key])
     if mount:
         args.extend(['-v', f'{mount}:/function:ro'])
-    docker(*args, image, *command)
+    if volume:
+        args.extend(['-v', volume])
+    docker(*args, image, *command, env=os.environ | env)
 
 def endpoint(name, port):
     if CONTAINER:
@@ -155,9 +169,19 @@ def endpoint(name, port):
         raise RuntimeError('Service port unavailable')
     return 'http://127.0.0.1:' + mapped[0]['HostPort']
 
-def start_project(p):
-    cfg = config(p)
-    pid, db = p['id'], dbname(p['id'])
+def start_rest(pid, cfg):
+    db = dbname(pid)
+    run_service(container_name(pid, 'rest'), IMAGES['rest'], {
+        'PGRST_DB_URI': f"postgres://{db}_api:{cfg['api_password']}@harborbase-db:5432/{db}",
+        'PGRST_DB_SCHEMAS': ','.join(cfg.get('rest_schemas', ['public'])),
+        'PGRST_DB_ANON_ROLE': 'anon',
+        'PGRST_JWT_SECRET': cfg['jwt_secret'],
+        'PGRST_DB_POOL': '3',
+        'PGRST_DB_MAX_ROWS': '1000',
+    }, 3000)
+
+def start_auth(pid, cfg):
+    db = dbname(pid)
     env = {'GOTRUE_API_HOST': '0.0.0.0', 'GOTRUE_API_PORT': '9999', 'API_EXTERNAL_URL': f'{PUBLIC_URL}/p/{pid}/auth/v1', 'GOTRUE_DB_DRIVER': 'postgres', 'GOTRUE_DB_DATABASE_URL': f"postgres://{db}_auth:{cfg['auth_password']}@harborbase-db:5432/{db}", 'GOTRUE_SITE_URL': cfg['site_url'], 'GOTRUE_URI_ALLOW_LIST': cfg['redirect_urls'], 'GOTRUE_JWT_SECRET': cfg['jwt_secret'], 'GOTRUE_JWT_AUD': 'authenticated', 'GOTRUE_JWT_DEFAULT_GROUP_NAME': 'authenticated', 'GOTRUE_JWT_ADMIN_ROLES': 'service_role', 'GOTRUE_JWT_EXP': '3600', 'GOTRUE_DB_MAX_POOL_SIZE': '3', 'GOTRUE_DB_MAX_IDLE_POOL_SIZE': '1', 'GOTRUE_EXTERNAL_EMAIL_ENABLED': 'true', 'GOTRUE_MAILER_AUTOCONFIRM': str(cfg['email_autoconfirm']).lower(), 'GOTRUE_LOG_LEVEL': 'warn'}
     for provider, settings in cfg.get('providers', {}).items():
         prefix = 'GOTRUE_EXTERNAL_' + provider.upper() + '_'
@@ -168,20 +192,158 @@ def start_project(p):
     if cfg.get('smtp'):
         for k, v in cfg['smtp'].items():
             env['GOTRUE_SMTP_' + k.upper()] = str(v)
+    auth_url = f'{PUBLIC_URL}/p/{pid}/auth/v1'
+    env['GOTRUE_JWT_ISSUER'] = auth_url
+    for operation in ('INVITE', 'CONFIRMATION', 'RECOVERY', 'EMAIL_CHANGE'):
+        env['GOTRUE_MAILER_URLPATHS_' + operation] = auth_url + '/verify'
     run_service(container_name(pid, 'auth'), IMAGES['auth'], env, 9999)
-    run_service(container_name(pid, 'rest'), IMAGES['rest'], {'PGRST_DB_URI': f"postgres://{db}_api:{cfg['api_password']}@harborbase-db:5432/{db}", 'PGRST_DB_SCHEMAS': 'public', 'PGRST_DB_ANON_ROLE': 'anon', 'PGRST_JWT_SECRET': cfg['jwt_secret'], 'PGRST_DB_POOL': '3', 'PGRST_DB_MAX_ROWS': '1000'}, 3000)
+
+def wait_http(service, port, path):
     for _ in range(40):
         try:
             with httpx.Client(timeout=2, trust_env=False) as client:
-                auth = client.get(endpoint(container_name(pid, 'auth'), 9999) + '/health')
-                rest = client.get(endpoint(container_name(pid, 'rest'), 3000) + '/')
-                if auth.status_code == 200 and rest.status_code == 200:
-                    write('UPDATE projects SET status=? WHERE id=?', ('running', pid))
+                if client.get(endpoint(service, port) + path).status_code == 200:
                     return
         except (httpx.HTTPError, RuntimeError):
             pass
         time.sleep(.5)
-    raise RuntimeError('Project services did not become healthy; configuration is saved and can be retried')
+    raise RuntimeError(f'{service} did not become healthy')
+
+def start_project(p):
+    cfg, pid = config(p), p['id']
+    start_auth(pid, cfg)
+    start_rest(pid, cfg)
+    wait_http(container_name(pid, 'auth'), 9999, '/health')
+    wait_http(container_name(pid, 'rest'), 3000, '/')
+    if cfg.get('storage'):
+        start_storage(pid, cfg)
+    if cfg.get('realtime'):
+        start_realtime(pid, cfg)
+    write('UPDATE projects SET status=? WHERE id=?', ('running', pid))
+
+def start_storage(pid, cfg):
+    db = dbname(pid)
+    role = db + '_storage'
+    settings = cfg['storage']
+    password = settings['password']
+    if not pg('SELECT 1 FROM pg_roles WHERE rolname=%s', params=(role,))['rows']:
+        pg(f"CREATE ROLE {role} LOGIN NOINHERIT PASSWORD '{password}'")
+        pg(f'GRANT anon, authenticated, service_role TO {role}')
+        pg(f'GRANT {db}_owner TO {role} WITH INHERIT TRUE, SET FALSE')
+    pg(f'GRANT CONNECT ON DATABASE {db} TO {role}')
+    pg(f'CREATE SCHEMA IF NOT EXISTS storage AUTHORIZATION {role}', db=db)
+    pg(f'GRANT USAGE, CREATE ON SCHEMA storage TO {db}_owner', db=db)
+    env = {
+        'DATABASE_URL': f'postgres://{role}:{password}@harborbase-db:5432/{db}',
+        'DB_INSTALL_ROLES': 'false',
+        'AUTH_JWT_SECRET': cfg['jwt_secret'],
+        'ANON_KEY': project_jwt(cfg, 'anon'),
+        'SERVICE_KEY': project_jwt(cfg, 'service_role'),
+        'STORAGE_PUBLIC_URL': f'{PUBLIC_URL}/p/{pid}',
+        'REQUEST_ALLOW_X_FORWARDED_PATH': 'true',
+        'TENANT_ID': pid,
+        'FILE_SIZE_LIMIT': str(STORAGE_LIMIT),
+        'UPLOAD_FILE_SIZE_LIMIT': str(STORAGE_LIMIT),
+        'UPLOAD_FILE_SIZE_LIMIT_STANDARD': str(STORAGE_LIMIT),
+        'STORAGE_FILE_BACKEND_PATH': '/var/lib/storage',
+        'STORAGE_BACKEND': 'file',
+        'STORAGE_S3_BUCKET': 'objects',
+        'STORAGE_S3_REGION': 'local',
+    }
+    if settings['backend'] == 'r2':
+        env.update({
+            'STORAGE_BACKEND': 's3',
+            'STORAGE_S3_BUCKET': settings['bucket'],
+            'STORAGE_S3_REGION': 'auto',
+            'STORAGE_S3_ENDPOINT': f"https://{settings['account_id']}.r2.cloudflarestorage.com",
+            'STORAGE_S3_FORCE_PATH_STYLE': 'true',
+            'STORAGE_S3_REQUEST_CHECKSUM_CALCULATION': 'WHEN_REQUIRED',
+            'STORAGE_S3_RESPONSE_CHECKSUM_VALIDATION': 'WHEN_REQUIRED',
+            'TUS_ALLOW_S3_TAGS': 'false',
+            'AWS_ACCESS_KEY_ID': settings['access_key_id'],
+            'AWS_SECRET_ACCESS_KEY': settings['secret_access_key'],
+        })
+    name = container_name(pid, 'storage')
+    run_service(name, IMAGES['storage'], env, 5000, volume=f'{name}:/var/lib/storage')
+    wait_http(name, 5000, '/status')
+    pg(f'''
+        GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+        ALTER TABLE storage.objects OWNER TO {db}_owner;
+        ALTER TABLE storage.buckets OWNER TO {db}_owner;
+        GRANT ALL ON storage.objects, storage.buckets TO service_role;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON storage.objects, storage.buckets TO anon, authenticated;
+        ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
+    ''', db=db)
+
+def start_realtime(pid, cfg):
+    if pg('SHOW wal_level')['rows'] != [['logical']]:
+        raise RuntimeError('Realtime needs a PostgreSQL server configured with wal_level=logical')
+    # Check the output plugin without allocating a replication slot.
+    try:
+        docker('exec', 'harborbase-db', 'sh', '-c', 'test -f "$(pg_config --pkglibdir)/wal2json.so"')
+    except RuntimeError as exc:
+        raise RuntimeError('Realtime requires wal2json in the HarborBase PostgreSQL image') from exc
+    db = dbname(pid)
+    role = db + '_realtime'
+    settings = cfg['realtime']
+    for upstream_role in ('supabase_realtime_admin', 'supabase_admin', 'dashboard_user'):
+        if not pg('SELECT 1 FROM pg_roles WHERE rolname=%s', params=(upstream_role,))['rows']:
+            pg(f'CREATE ROLE {upstream_role} NOLOGIN NOINHERIT')
+    if not pg('SELECT 1 FROM pg_roles WHERE rolname=%s', params=(role,))['rows']:
+        pg(f"CREATE ROLE {role} LOGIN REPLICATION NOINHERIT PASSWORD '{settings['password']}'")
+        pg(f'GRANT anon, authenticated, service_role TO {role}')
+        pg(f'GRANT {db}_owner TO {role} WITH INHERIT TRUE, SET FALSE')
+    pg(f'GRANT CONNECT, CREATE ON DATABASE {db} TO {role}')
+    pg(f'GRANT SET ON PARAMETER log_min_messages TO {role}')
+    pg(f'GRANT supabase_admin TO {role} WITH INHERIT TRUE, SET FALSE')
+    pg(f'GRANT supabase_realtime_admin TO {role} WITH INHERIT TRUE, SET TRUE')
+    pg(f'CREATE SCHEMA IF NOT EXISTS _realtime AUTHORIZATION {role}; '
+       f'CREATE SCHEMA IF NOT EXISTS realtime AUTHORIZATION {role}', db=db)
+    if not pg("SELECT 1 FROM pg_publication WHERE pubname='supabase_realtime'", db=db)['rows']:
+        pg(f'CREATE PUBLICATION supabase_realtime; ALTER PUBLICATION supabase_realtime OWNER TO {db}_owner', db=db)
+    # This extension is shipped with PostgreSQL. Realtime uses it in its tenant migrations.
+    pg('CREATE EXTENSION IF NOT EXISTS pgcrypto', db=db)
+    management_secret = hmac.digest(settings['secret_key_base'].encode(), b'harborbase-realtime-management', 'sha256').hex()
+    env = {
+        'PORT': '4000', 'DB_HOST': 'harborbase-db', 'DB_PORT': '5432', 'DB_NAME': db,
+        'DB_USER': role, 'DB_PASSWORD': settings['password'],
+        'DB_AFTER_CONNECT_QUERY': 'SET search_path TO _realtime',
+        'DB_ENC_KEY': settings['db_enc_key'], 'SECRET_KEY_BASE': settings['secret_key_base'],
+        'API_JWT_SECRET': management_secret, 'METRICS_JWT_SECRET': management_secret,
+        'SEED_SELF_HOST': 'false', 'RUN_JANITOR': 'true', 'APP_NAME': 'realtime',
+        'SLOT_NAME_SUFFIX': pid,
+        'CLUSTER_STRATEGIES': '', 'GEN_RPC_SOCKET_IP': '127.0.0.1',
+        'ERL_AFLAGS': '-proto_dist inet_tcp +S 2:2 +SDio 2',
+        'RELEASE_COOKIE': settings['cookie'],
+        'DB_POOL_SIZE': '3', 'NUM_ACCEPTORS': '10',
+    }
+    name = container_name(pid, 'realtime')
+    run_service(name, IMAGES['realtime'], env, 4000)
+    wait_http(name, 4000, '/healthcheck')
+    # The upstream admin endpoints validate their signing key without enforcing an app role.
+    # Register the tenant separately so project JWTs cannot authenticate to those endpoints.
+    credential = jwt.encode({'role': 'admin', 'exp': int(time.time()) + 60}, management_secret, algorithm='HS256')
+    # A pinned upstream migration grants the NOLOGIN owner role to postgres.
+    # Remove the dependent bootstrap grant and the delegation right afterwards.
+    pg(f'GRANT supabase_realtime_admin TO {role} WITH ADMIN TRUE')
+    try:
+        with httpx.Client(timeout=30, trust_env=False) as client:
+            response = client.put(endpoint(name, 4000) + '/api/tenants/realtime-dev',
+                                  headers={'Authorization': 'Bearer ' + credential}, json={'tenant': {
+                'jwt_secret': cfg['jwt_secret'],
+                'extensions': [{'type': 'postgres_cdc_rls', 'settings': {
+                    'db_name': db, 'db_host': 'harborbase-db', 'db_port': '5432', 'db_user': role,
+                    'db_password': settings['password'], 'region': 'us-east-1', 'poll_interval_ms': 100,
+                    'poll_max_record_bytes': 1048576, 'ssl_enforced': False,
+                }}],
+            }})
+    except httpx.HTTPError as exc:
+        raise RuntimeError('Realtime tenant configuration request failed') from exc
+    finally:
+        pg(f'REVOKE ADMIN OPTION FOR supabase_realtime_admin FROM {role} CASCADE')
+    if response.status_code not in {200, 201}:
+        raise RuntimeError(f'Realtime tenant configuration failed (HTTP {response.status_code})')
 
 def provision(p):
     cfg, db = config(p), dbname(p['id'])
@@ -218,7 +380,9 @@ async def guard(request, call_next):
         origin = request.headers.get('origin')
         if origin and origin != PUBLIC_URL and origin != str(request.base_url).rstrip('/'):
             return JSONResponse({'detail': 'Cross-origin management request denied'}, 403)
-    if int(request.headers.get('content-length', '0')) > 2_000_000:
+    path = request.url.path
+    limit = STORAGE_LIMIT + 1024 * 1024 if re.match(r'^/p/[^/]+/storage/v1/', path) else 2_000_000
+    if int(request.headers.get('content-length', '0')) > limit:
         return JSONResponse({'detail': 'Request too large'}, 413)
     response = await call_next(request)
     if request.url.path.startswith('/api/'):
@@ -329,10 +493,138 @@ def restart(request: Request, pid: str):
 def keys(request: Request, pid: str):
     a, p = project_for(request, pid, 'admin')
     cfg = config(p)
-    def token(role):
-        return jwt.encode({'role': role, 'iss': 'harborbase', 'iat': int(time.time()), 'exp': int(time.time()) + 31536000}, cfg['jwt_secret'], algorithm='HS256')
     audit(a, 'project.keys.read', p['org_id'], pid)
-    return {'url': f'{PUBLIC_URL}/p/{pid}', 'anon_key': token('anon'), 'service_role_key': token('service_role'), 'warning': 'service_role bypasses RLS; server use only'}
+    return {
+        'url': f'{PUBLIC_URL}/p/{pid}',
+        'anon_key': project_jwt(cfg, 'anon'), 'service_role_key': project_jwt(cfg, 'service_role'),
+        'publishable_key': project_api_key(pid, cfg, 'publishable'),
+        'secret_key': project_api_key(pid, cfg, 'secret'),
+        'warning': 'Secret and service_role keys bypass RLS; server use only',
+    }
+
+def project_jwt(cfg, role, lifetime=31536000):
+    now = int(time.time())
+    return jwt.encode({'role': role, 'iss': 'harborbase', 'iat': now, 'exp': now + lifetime}, cfg['jwt_secret'], algorithm='HS256')
+
+def project_api_key(pid, cfg, kind):
+    generation = cfg.get(f'{kind}_key_generation', '')
+    digest = hmac.digest(MASTER.encode(), f'harborbase:project-api:{pid}:{kind}:{generation}'.encode(), 'sha256')
+    return f'sb_{kind}_{base64.urlsafe_b64encode(digest).decode().rstrip("=")}'
+
+@app.post('/api/projects/{pid}/keys/rotate/{kind}')
+def rotate_api_key(request: Request, pid: str, kind: str):
+    a, p = project_for(request, pid, 'admin')
+    if kind not in {'publishable', 'secret'}:
+        raise HTTPException(404, 'Unknown API key type')
+    with LOCK:
+        cfg = config(one('SELECT * FROM projects WHERE id=?', (pid,)))
+        cfg[f'{kind}_key_generation'] = secrets.token_urlsafe(32)
+        write('UPDATE projects SET secret=? WHERE id=?', (seal(cfg), pid))
+    audit(a, f'project.keys.rotate.{kind}', p['org_id'], pid)
+    return {f'{kind}_key': project_api_key(pid, cfg, kind)}
+
+class RestSettings(BaseModel):
+    schemas: list[str] = Field(min_length=1, max_length=32)
+
+@app.get('/api/projects/{pid}/rest')
+def rest_settings(request: Request, pid: str):
+    _, p = project_for(request, pid)
+    return {'schemas': config(p).get('rest_schemas', ['public'])}
+
+@app.put('/api/projects/{pid}/rest')
+def update_rest_settings(request: Request, pid: str, body: RestSettings):
+    a, p = project_for(request, pid, 'admin')
+    if len(set(body.schemas)) != len(body.schemas) or any(
+        not re.fullmatch('[a-z_][a-z0-9_]{0,62}', schema) for schema in body.schemas
+    ):
+        raise HTTPException(422, 'Use unique lowercase schema identifiers')
+    db = dbname(pid)
+    with LOCK:
+        cfg = config(one('SELECT * FROM projects WHERE id=?', (pid,)))
+        owned = pg('SELECT nspname FROM pg_namespace WHERE nspowner = (SELECT oid FROM pg_roles WHERE rolname = %s)',
+                   db=db, params=(db + '_owner',))
+        reserved = {'auth', 'storage', 'realtime', '_realtime', 'information_schema'}
+        if set(body.schemas) & reserved or not set(body.schemas).issubset({row[0] for row in owned['rows']}):
+            raise HTTPException(422, 'Only schemas owned by this project can be exposed')
+        updated = cfg | {'rest_schemas': body.schemas}
+        try:
+            start_rest(pid, updated)
+            wait_http(container_name(pid, 'rest'), 3000, '/')
+        except RuntimeError:
+            start_rest(pid, cfg)
+            raise
+        write('UPDATE projects SET secret=? WHERE id=?', (seal(updated), pid))
+    audit(a, 'rest.configure', p['org_id'], pid)
+    return {'schemas': body.schemas}
+
+class StorageSettings(BaseModel):
+    backend: str = Field(pattern='^(file|r2)$')
+    account_id: str | None = Field(default=None, pattern='^[a-f0-9]{32}$')
+    bucket: str | None = Field(default=None, pattern='^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$')
+    access_key_id: str | None = Field(default=None, min_length=1, max_length=256)
+    secret_access_key: str | None = Field(default=None, min_length=1, max_length=256)
+
+@app.get('/api/projects/{pid}/storage')
+def storage_settings(request: Request, pid: str):
+    _, p = project_for(request, pid, 'admin')
+    storage = config(p).get('storage', {})
+    return {'backend': storage.get('backend'), 'bucket': storage.get('bucket'), 'url': f'{PUBLIC_URL}/p/{pid}/storage/v1'}
+
+@app.put('/api/projects/{pid}/storage')
+def update_storage_settings(request: Request, pid: str, body: StorageSettings):
+    a, p = project_for(request, pid, 'admin')
+    with LOCK:
+        cfg = config(one('SELECT * FROM projects WHERE id=?', (pid,)))
+        previous = cfg.get('storage')
+        settings = body.model_dump(exclude_none=True)
+        if body.backend == 'r2' and not all(settings.get(k) for k in ('account_id', 'bucket', 'access_key_id', 'secret_access_key')):
+            raise HTTPException(422, 'R2 needs an account ID, bucket and bucket-scoped S3 credentials')
+        if previous and any(previous.get(key) != settings.get(key) for key in ('backend', 'account_id', 'bucket')):
+            if pg('SELECT 1 FROM storage.objects LIMIT 1', db=dbname(pid))['rows']:
+                raise HTTPException(409, 'Move existing file data before changing the storage destination')
+        settings['password'] = previous['password'] if previous else secrets.token_hex(24)
+        updated = cfg | {'storage': settings}
+        # Reuse database-role credentials if an earlier first attempt left the role in place.
+        if not previous:
+            role = dbname(pid) + '_storage'
+            if pg('SELECT 1 FROM pg_roles WHERE rolname=%s', params=(role,))['rows']:
+                pg(f"ALTER ROLE {role} PASSWORD '{settings['password']}'")
+        try:
+            start_storage(pid, updated)
+        except (RuntimeError, psycopg.Error):
+            if previous:
+                start_storage(pid, cfg)
+            raise
+        write('UPDATE projects SET secret=? WHERE id=?', (seal(updated), pid))
+    audit(a, 'storage.configure', p['org_id'], pid)
+    return storage_settings(request, pid)
+
+@app.get('/api/projects/{pid}/realtime')
+def realtime_settings(request: Request, pid: str):
+    _, p = project_for(request, pid)
+    return {'enabled': bool(config(p).get('realtime')), 'url': f'{PUBLIC_URL}/p/{pid}/realtime/v1'}
+
+@app.put('/api/projects/{pid}/realtime')
+def enable_realtime(request: Request, pid: str):
+    a, p = project_for(request, pid, 'admin')
+    with LOCK:
+        cfg = config(one('SELECT * FROM projects WHERE id=?', (pid,)))
+        if not cfg.get('realtime'):
+            settings = {'password': secrets.token_hex(24), 'db_enc_key': secrets.token_hex(8),
+                        'secret_key_base': secrets.token_hex(48), 'cookie': secrets.token_hex(28)}
+            role = dbname(pid) + '_realtime'
+            if pg('SELECT 1 FROM pg_roles WHERE rolname=%s', params=(role,))['rows']:
+                # Keep the pending keys for any migrations that succeeded before a failed startup.
+                if not cfg.get('realtime_pending'):
+                    raise RuntimeError('Realtime database role exists without recoverable configuration')
+                settings = cfg['realtime_pending']
+            cfg['realtime_pending'] = settings
+            write('UPDATE projects SET secret=? WHERE id=?', (seal(cfg), pid))
+            start_realtime(pid, cfg | {'realtime': settings})
+            cfg['realtime'] = cfg.pop('realtime_pending')
+            write('UPDATE projects SET secret=? WHERE id=?', (seal(cfg), pid))
+    audit(a, 'realtime.enable', p['org_id'], pid)
+    return realtime_settings(request, pid)
 
 class Query(BaseModel):
     sql: str = Field(min_length=1, max_length=50000)
@@ -374,31 +666,45 @@ def auth_config(request: Request, pid: str):
     providers = {name: {'enabled': settings.get('enabled', False), 'client_id': settings.get('client_id', ''), 'secret_configured': bool(settings.get('secret'))} for name, settings in cfg['providers'].items()}
     return {'site_url': cfg['site_url'], 'redirect_urls': cfg['redirect_urls'], 'email_autoconfirm': cfg['email_autoconfirm'], 'providers': providers, 'smtp_configured': bool(cfg.get('smtp')), 'callback_url': f'{PUBLIC_URL}/p/{pid}/auth/v1/callback'}
 
+class ProviderConfig(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled: bool | None = None
+    client_id: str | None = Field(default=None, max_length=4096)
+    secret: str | None = Field(default=None, max_length=8192)
+
 class AuthConfig(BaseModel):
     site_url: str
     redirect_urls: str
     email_autoconfirm: bool = False
-    providers: dict = Field(default_factory=dict)
+    providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     smtp: dict | None = None
 
 @app.put('/api/projects/{pid}/auth')
 def update_auth(request: Request, pid: str, body: AuthConfig):
     a, p = project_for(request, pid, 'admin')
-    cfg = config(p)
-    for name, settings in body.providers.items():
-        if name not in ['google', 'github', 'apple', 'azure', 'discord'] or set(settings) - {'enabled', 'client_id', 'secret'}:
-            raise HTTPException(422, 'Unsupported provider or setting')
-        old = cfg['providers'].get(name, {})
-        cfg['providers'][name] = old | settings
-    cfg.update(site_url=body.site_url, redirect_urls=body.redirect_urls, email_autoconfirm=body.email_autoconfirm)
-    if body.smtp is not None:
-        if set(body.smtp) - {'host', 'port', 'user', 'pass', 'admin_email', 'sender_name'}:
-            raise HTTPException(422, 'Unsupported SMTP field')
-        cfg['smtp'] = body.smtp
     with LOCK:
-        p['secret'] = seal(cfg)
-        write('UPDATE projects SET secret=? WHERE id=?', (p['secret'], pid))
-        start_project(p)
+        p = one('SELECT * FROM projects WHERE id=?', (pid,))
+        previous = config(p)
+        cfg = config(p)
+        for name, settings in body.providers.items():
+            if name not in {'google', 'github', 'apple', 'azure', 'discord'}:
+                raise HTTPException(422, 'Unsupported provider')
+            current = cfg['providers'].get(name, {}) | settings.model_dump(exclude_none=True)
+            if current.get('enabled') and not (current.get('client_id') and current.get('secret')):
+                raise HTTPException(422, 'An enabled provider requires its client ID and secret')
+            cfg['providers'][name] = current
+        cfg.update(site_url=body.site_url, redirect_urls=body.redirect_urls, email_autoconfirm=body.email_autoconfirm)
+        if body.smtp is not None:
+            if set(body.smtp) - {'host', 'port', 'user', 'pass', 'admin_email', 'sender_name', 'max_frequency'}:
+                raise HTTPException(422, 'Unsupported SMTP field')
+            cfg['smtp'] = body.smtp
+        try:
+            start_auth(pid, cfg)
+            wait_http(container_name(pid, 'auth'), 9999, '/health')
+        except RuntimeError:
+            start_auth(pid, previous)
+            raise
+        write('UPDATE projects SET secret=? WHERE id=?', (seal(cfg), pid))
     audit(a, 'auth.configure', p['org_id'], pid)
     return auth_config(request, pid)
 
@@ -499,7 +805,8 @@ def restore(request: Request, pid: str, bid: str, body: Restore):
     dump = CIPHER.decrypt(blob)
     with LOCK:
         before = make_backup(p, 'before-restore')
-        for kind in ['auth', 'rest']:
+        cfg = config(p)
+        for kind in ['auth', 'rest'] + [kind for kind in ('storage', 'realtime') if cfg.get(kind)]:
             docker('stop', container_name(pid, kind))
         write('UPDATE projects SET status=? WHERE id=?', ('restoring', pid))
         try:
@@ -520,11 +827,13 @@ def restore(request: Request, pid: str, bid: str, body: Restore):
 @app.get('/api/projects/{pid}/functions')
 def functions(request: Request, pid: str):
     project_for(request, pid)
-    return many('SELECT id,name,created FROM functions WHERE project_id=? ORDER BY created', (pid,))
+    return many('SELECT id,name,created,verify_jwt,privileged FROM functions WHERE project_id=? ORDER BY created', (pid,))
 
 class Function(BaseModel):
     name: str = Field(pattern='^[a-z][a-z0-9-]{0,39}$')
     code: str = Field(min_length=1, max_length=100000)
+    verify_jwt: bool = True
+    privileged: bool = False
 
 @app.post('/api/projects/{pid}/functions', status_code=201)
 def deploy_function(request: Request, pid: str, body: Function):
@@ -532,13 +841,37 @@ def deploy_function(request: Request, pid: str, body: Function):
     fid = pid + '-' + body.name
     folder = DATA / 'functions' / fid
     with LOCK:
+        existing = one('SELECT verify_jwt,privileged FROM functions WHERE id=?', (fid,))
+        if body.privileged or not body.verify_jwt or (existing and (existing['privileged'] or not existing['verify_jwt'])):
+            access(a, p['org_id'], pid, 'admin')
         folder.mkdir(exist_ok=True)
         (folder / 'index.ts').write_text(body.code)
         name = 'harborbase-fn-' + fid
-        run_service(name, IMAGES['edge'], {'PORT': '9000'}, 9000, command=['start', '--main-service', '/function'], mount=folder)
-        write('INSERT INTO functions VALUES(?,?,?,?,?) ON CONFLICT(project_id,name) DO UPDATE SET created=excluded.created', (fid, pid, body.name, 9000, time.time()))
+        cfg = config(one('SELECT * FROM projects WHERE id=?', (pid,)))
+        default_internal_url = 'http://dashboard:5680' if CONTAINER else 'http://host.docker.internal:5680'
+        internal_url = os.getenv('HB_FUNCTION_API_URL', default_internal_url).rstrip('/')
+        env = {
+            'PORT': '9000',
+            'SUPABASE_URL': f'{internal_url}/p/{pid}',
+            'SUPABASE_PUBLIC_URL': f'{PUBLIC_URL}/p/{pid}',
+            'SUPABASE_ANON_KEY': project_jwt(cfg, 'anon'),
+            'SUPABASE_PUBLISHABLE_KEY': project_api_key(pid, cfg, 'publishable'),
+            'DENO_DEPLOYMENT_ID': fid,
+            'DENO_REGION': 'local',
+        }
+        if body.privileged:
+            db = dbname(pid)
+            env.update(SUPABASE_SERVICE_ROLE_KEY=project_jwt(cfg, 'service_role'),
+                       SUPABASE_SECRET_KEY=project_api_key(pid, cfg, 'secret'),
+                       SUPABASE_DB_URL=f"postgres://{db}_owner:{cfg['owner_password']}@harborbase-db:5432/{db}")
+        run_service(name, IMAGES['edge'], env, 9000, command=['start', '--main-service', '/function'], mount=folder)
+        write('''INSERT INTO functions(id,project_id,name,port,created,verify_jwt,privileged) VALUES(?,?,?,?,?,?,?)
+                 ON CONFLICT(project_id,name) DO UPDATE SET created=excluded.created,
+                    verify_jwt=excluded.verify_jwt, privileged=excluded.privileged''',
+              (fid, pid, body.name, 9000, time.time(), body.verify_jwt, body.privileged))
     audit(a, 'function.deploy', p['org_id'], pid)
-    return {'name': body.name, 'url': f'{PUBLIC_URL}/p/{pid}/functions/v1/{body.name}', 'authentication': 'valid project JWT required'}
+    return {'name': body.name, 'url': f'{PUBLIC_URL}/p/{pid}/functions/v1/{body.name}',
+            'verify_jwt': body.verify_jwt, 'authentication': 'valid project JWT required' if body.verify_jwt else 'function-managed'}
 
 @app.get('/api/audit')
 def audit_log(request: Request):
@@ -549,42 +882,235 @@ def audit_log(request: Request):
         return many('SELECT * FROM audit WHERE org_id=? AND project_id=? ORDER BY created DESC LIMIT 100', (a['org_id'], a['project_id']))
     return many('SELECT * FROM audit WHERE org_id=? ORDER BY created DESC LIMIT 100', (a['org_id'],))
 
-@app.api_route('/p/{pid}/{kind}/v1/{path:path}', methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
+METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
+API_HEADERS = {
+    'authorization', 'apikey', 'content-type', 'prefer', 'range', 'range-unit', 'accept',
+    'accept-profile', 'content-profile', 'x-client-info', 'x-supabase-api-version',
+}
+STORAGE_HEADERS = {'x-upsert', 'cache-control', 'if-match', 'if-none-match', 'if-modified-since',
+                   'upload-length', 'upload-offset', 'upload-metadata', 'tus-resumable'}
+HOP_HEADERS = {'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'trailer', 'te',
+               'proxy-authorization', 'proxy-authenticate'}
+PRIVATE_REQUEST_HEADERS = HOP_HEADERS | {'host', 'cookie', 'content-length', 'forwarded', 'cf-access-jwt-assertion', 'cf-access-client-id', 'cf-access-client-secret'}
+PRIVATE_RESPONSE_HEADERS = HOP_HEADERS | {
+    'content-encoding', 'content-length', 'set-cookie', 'set-cookie2', 'clear-site-data',
+    'service-worker-allowed', 'content-security-policy', 'content-security-policy-report-only',
+}
+
+def cors_headers(request, kind):
+    headers = set(API_HEADERS)
+    if kind == 'storage':
+        headers.update(STORAGE_HEADERS)
+    if kind == 'functions':
+        headers.update(header for value in request.headers.get('access-control-request-headers', '').split(',')
+                       if re.fullmatch(r'[a-z0-9!#$%&\'*+.^_`|~-]+', header := value.strip().lower())
+                       and header not in PRIVATE_REQUEST_HEADERS and not header.startswith('x-forwarded-'))
+    return {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': ', '.join(sorted(headers)),
+        'Access-Control-Allow-Methods': ', '.join(METHODS),
+        'Access-Control-Expose-Headers': 'content-range, location, range-unit, preference-applied, x-sb-error-code',
+    }
+
+OPAQUE_KEY_PREFIXES = ('sb_publishable_', 'sb_secret_')
+
+def project_authorization(pid, cfg, headers, browser=False, lifetime=60):
+    api_key = headers.get('apikey', '')
+    bearer = headers.get('authorization', '').removeprefix('Bearer ')
+    if bearer.startswith(OPAQUE_KEY_PREFIXES) and bearer != api_key:
+        raise HTTPException(401, 'An opaque project key must be supplied in the apikey header')
+    if not api_key.startswith(OPAQUE_KEY_PREFIXES):
+        return bearer
+    kind = 'secret' if api_key.startswith('sb_secret_') else 'publishable'
+    expected = project_api_key(pid, cfg, kind)
+    if not hmac.compare_digest(api_key.encode(), expected.encode()) or (kind == 'secret' and browser):
+        raise HTTPException(401, 'Invalid API key')
+    # An explicitly supplied user JWT keeps its original identity and RLS permissions.
+    if bearer and bearer != api_key:
+        return bearer
+    role = 'service_role' if kind == 'secret' else 'anon'
+    return project_jwt(cfg, role, lifetime=lifetime)
+
+@app.api_route('/p/{pid}/{kind}/v1/{path:path}', methods=METHODS)
 async def gateway(request: Request, pid: str, kind: str, path: str):
     p = one('SELECT * FROM projects WHERE id=?', (pid,))
     if not p or p['status'] != 'running':
         raise HTTPException(404, 'Running project not found')
-    cors = {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization,apikey,content-type,prefer,x-client-info,range', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS', 'Access-Control-Expose-Headers': 'content-range,location'}
+    cors = cors_headers(request, kind)
     if request.method == 'OPTIONS':
         return Response(status_code=204, headers=cors)
+    cfg = config(p)
+    try:
+        authorization = project_authorization(pid, cfg, request.headers, browser=(
+            'mozilla/' in request.headers.get('user-agent', '').lower()
+        ))
+    except HTTPException as exc:
+        return JSONResponse({'message': exc.detail}, exc.status_code, headers=cors)
     if kind in ['auth', 'rest']:
         upstream = endpoint(container_name(pid, kind), 9999 if kind == 'auth' else 3000)
+    elif kind == 'storage' and cfg.get('storage'):
+        upstream = endpoint(container_name(pid, 'storage'), 5000)
+    elif kind == 'realtime' and cfg.get('realtime') and request.method == 'POST' and (
+        path == 'api/broadcast' or re.fullmatch(r'api/broadcast/[^/]+/events/[^/]+', path)
+    ):
+        upstream = endpoint(container_name(pid, 'realtime'), 4000)
     elif kind == 'functions':
         fname = path.split('/')[0]
         fn = one('SELECT * FROM functions WHERE project_id=? AND name=?', (pid, fname))
         if not fn:
             raise HTTPException(404, 'Function not found')
-        token = request.headers.get('authorization', '').removeprefix('Bearer ')
-        try:
-            jwt.decode(token, config(p)['jwt_secret'], algorithms=['HS256'], options={'verify_aud': False})
-        except jwt.PyJWTError:
-            raise HTTPException(401, 'Valid project JWT required')
+        if fn['verify_jwt']:
+            try:
+                jwt.decode(authorization, cfg['jwt_secret'], algorithms=['HS256'], options={'verify_aud': False, 'require': ['exp']})
+            except jwt.PyJWTError:
+                return JSONResponse({'message': 'Valid project JWT required'}, 401, headers=cors)
         upstream = endpoint('harborbase-fn-' + fn['id'], 9000)
-        path = '/'.join(path.split('/')[1:])
     else:
         raise HTTPException(404, 'Unknown service')
-    allowed = ['authorization', 'apikey', 'content-type', 'prefer', 'range', 'accept', 'x-client-info']
-    headers = {k: v for k, v in request.headers.items() if k.lower() in allowed}
+    if kind == 'functions':
+        connection_headers = {value.strip().lower() for value in request.headers.get('connection', '').split(',')}
+        headers = {k: v for k, v in request.headers.items()
+                   if k not in PRIVATE_REQUEST_HEADERS | connection_headers and not k.startswith('x-forwarded-')}
+    else:
+        permitted = API_HEADERS | STORAGE_HEADERS if kind == 'storage' else API_HEADERS
+        headers = {k: v for k, v in request.headers.items() if k in permitted}
+        if authorization and request.headers.get('apikey', '').startswith(OPAQUE_KEY_PREFIXES):
+            headers['authorization'] = 'Bearer ' + authorization
+    if kind == 'storage':
+        headers['x-forwarded-prefix'] = '/storage/v1'
+        return await storage_proxy(request, upstream, path, headers, cors)
+    if kind == 'realtime':
+        headers['host'] = 'realtime-dev.local'
     body = await request.body()
     if len(body) > 2_000_000:
         raise HTTPException(413, 'Request too large')
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False) as client:
-            r = await client.request(request.method, upstream + '/' + path, params=request.query_params.multi_items(), content=body, headers=headers)
+            url = httpx.URL(upstream).copy_with(path='/' + path, query=request.scope['query_string'])
+            r = await client.request(request.method, url, content=body, headers=headers)
     except httpx.HTTPError:
         raise HTTPException(502, 'Project service unavailable')
-    out = {k: v for k, v in r.headers.items() if k.lower() in ['content-type', 'content-range', 'location', 'www-authenticate']}
+    if kind == 'functions':
+        connection_headers = {value.strip().lower() for value in r.headers.get('connection', '').split(',')}
+        out = {k: v for k, v in r.headers.items()
+               if k not in PRIVATE_RESPONSE_HEADERS | connection_headers and not k.startswith('access-control-')}
+        out['content-security-policy'] = 'sandbox'
+        cors['Access-Control-Expose-Headers'] = ', '.join(sorted(out))
+    else:
+        out = {k: v for k, v in r.headers.items() if k in {
+            'content-type', 'content-range', 'location', 'www-authenticate', 'range-unit',
+            'preference-applied', 'x-sb-error-code', 'retry-after',
+        }}
+    if request.method == 'HEAD' and 'content-length' in r.headers:
+        out['content-length'] = r.headers['content-length']
     return Response(r.content, r.status_code, headers=out | cors)
+
+async def storage_proxy(request, upstream, path, headers, cors):
+    async def bounded_upload():
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > STORAGE_LIMIT + 1024 * 1024:
+                raise HTTPException(413, 'Request too large')
+            yield chunk
+
+    if 'content-length' in request.headers:
+        headers['content-length'] = request.headers['content-length']
+    body = bounded_upload() if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} else None
+    client = httpx.AsyncClient(timeout=60, trust_env=False)
+    try:
+        url = httpx.URL(upstream).copy_with(path='/' + path, query=request.scope['query_string'])
+        response = await client.send(client.build_request(request.method, url, headers=headers, content=body), stream=True)
+    except httpx.HTTPError:
+        await client.aclose()
+        return JSONResponse({'message': 'Storage service unavailable'}, 502, headers=cors)
+    except BaseException:
+        await client.aclose()
+        raise
+
+    async def download():
+        try:
+            async for chunk in response.aiter_raw():
+                yield chunk
+        finally:
+            await response.aclose()
+            await client.aclose()
+
+    included = {'content-type', 'content-length', 'content-encoding', 'content-range', 'content-disposition',
+                'last-modified', 'location', 'etag', 'cache-control', 'accept-ranges', 'upload-offset', 'tus-resumable'}
+    output = {key: value for key, value in response.headers.items() if key in included}
+    output['content-security-policy'] = 'sandbox'
+    cors['Access-Control-Expose-Headers'] += ', etag, content-disposition, accept-ranges, last-modified, upload-offset, tus-resumable'
+    return StreamingResponse(download(), response.status_code, headers=output | cors)
+
+def realtime_message(text, original_key, jwt_token):
+    if not original_key.startswith(OPAQUE_KEY_PREFIXES):
+        return text
+    try:
+        frame = json.loads(text)
+    except ValueError:
+        return text
+    event = payload = None
+    if isinstance(frame, list) and len(frame) == 5:
+        event, payload = frame[3:]
+    elif isinstance(frame, dict):
+        event, payload = frame.get('event'), frame.get('payload')
+    if event in ('phx_join', 'access_token') and isinstance(payload, dict) and payload.get('access_token') == original_key:
+        payload['access_token'] = jwt_token
+        return json.dumps(frame, separators=(',', ':'))
+    return text
+
+@app.websocket('/p/{pid}/realtime/v1/websocket')
+async def realtime_socket(socket: WebSocket, pid: str):
+    p = one('SELECT * FROM projects WHERE id=?', (pid,))
+    if not p or p['status'] != 'running' or not (cfg := config(p)).get('realtime'):
+        await socket.close(code=1008)
+        return
+    key = socket.query_params.get('apikey', '')
+    try:
+        token = project_authorization(pid, cfg, {'apikey': key, 'authorization': 'Bearer ' + key},
+                                      browser='mozilla/' in socket.headers.get('user-agent', '').lower(), lifetime=3600)
+        jwt.decode(token, cfg['jwt_secret'], algorithms=['HS256'], options={'verify_aud': False, 'require': ['exp']})
+    except (HTTPException, jwt.PyJWTError):
+        await socket.close(code=1008)
+        return
+    try:
+        dest = urlsplit(await asyncio.to_thread(endpoint, container_name(pid, 'realtime'), 4000))
+        params = urlencode([(k, v) for k, v in socket.query_params.multi_items() if k != 'apikey'] + [('apikey', token)])
+        uri = f'ws://realtime-dev.local:{dest.port}/socket/websocket?{params}'
+        async with websocket_connect(uri, host=dest.hostname, proxy=None, open_timeout=5, max_size=2_000_000) as service:
+            await socket.accept()
+
+            async def forward_to_service():
+                while True:
+                    message = await socket.receive()
+                    if message['type'] == 'websocket.disconnect':
+                        return
+                    if message.get('text') is not None:
+                        await service.send(realtime_message(message['text'], key, token))
+                    elif message.get('bytes') is not None:
+                        await service.send(message['bytes'])
+
+            async def forward_to_client():
+                async for frame in service:
+                    if isinstance(frame, str):
+                        await socket.send_text(frame)
+                    else:
+                        await socket.send_bytes(frame)
+
+            tasks = [asyncio.create_task(coro()) for coro in (forward_to_service, forward_to_client)]
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    except (RuntimeError, OSError, TimeoutError, WebSocketException, WebSocketDisconnect, ConnectionClosed):
+        pass
+    try:
+        await socket.close(code=1011)
+    except (RuntimeError, WebSocketDisconnect):
+        pass
 
 @app.get('/')
 def index():

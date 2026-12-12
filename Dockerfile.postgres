@@ -1,0 +1,7 @@
+FROM postgres:16-alpine AS build
+RUN apk add --no-cache build-base clang llvm
+ADD --checksum=sha256:18b4bdec28c74a8fc98a11c72de38378a760327ef8e5e42e975b0029eb96ba0d https://codeload.github.com/eulerto/wal2json/tar.gz/refs/tags/wal2json_2_6 /tmp/wal2json.tar.gz
+RUN mkdir /tmp/wal2json && tar -xzf /tmp/wal2json.tar.gz -C /tmp/wal2json --strip-components=1 && make -C /tmp/wal2json with_llvm=no
+
+FROM postgres:16-alpine
+COPY --from=build /tmp/wal2json/wal2json.so /usr/local/lib/postgresql/wal2json.so

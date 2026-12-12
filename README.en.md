@@ -44,6 +44,7 @@ Commands return JSON and stable exit codes. Tokens have organization/project sco
 - Shared PostgreSQL cluster with a database, login roles and JWT key per project.
 - Project-level Supabase Auth, OAuth provider configuration and application-user management.
 - PostgREST APIs and TypeScript functions in separate containers.
+- Optional Supabase Storage and Realtime per project, with an optional Cloudflare R2 storage backend.
 - Encrypted database snapshots and restore with an automatic pre-restore backup.
 - Organization/project permissions, named agent tokens and an audit log.
 
@@ -52,6 +53,8 @@ Intended for trusted administrators and developers. The management service contr
 OAuth logins require your provider credentials and callback verification. Apple client secrets require renewal. Capacity for 100 projects, production HA, full SDK compatibility, PITR and off-host scheduled backups are not verified or implemented. Database restore does not roll back provider settings or function code, or immediately revoke old JWTs.
 
 The local Python management service and Docker data plane passed six real integration tests plus browser checks. The full management-container build was blocked by the development machine's Docker proxy; VPS deployment remains to be validated. See [verification](docs/verification.md).
+
+For the latest 28-case SDK comparison and its tested boundaries, see the [compatibility report](docs/supabase-compatibility.md). To configure modern API keys, schemas, R2 or Realtime, see the [service guide](docs/supabase-services.md).
 
 ## Documentation
 

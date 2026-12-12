@@ -42,7 +42,7 @@ def main():
             if '=' in line:
                 k, v = line.split('=', 1)
                 os.environ.setdefault(k, v)
-        os.execv(str(ROOT / '.venv/bin/uvicorn'), ['uvicorn', 'server.app:app', '--host', '127.0.0.1', '--port', '5680'])
+        os.execv(str(ROOT / '.venv/bin/uvicorn'), ['uvicorn', 'server.app:app', '--host', '127.0.0.1', '--port', '5680', '--no-access-log'])
     else:
         print('python3 scripts.py init|up|dev|status|down')
 

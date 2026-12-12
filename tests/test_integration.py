@@ -138,3 +138,37 @@ def test_cli_json_and_permission_exit_codes(lab):
     env['HB_TOKEN'] = 'invalid'
     r = subprocess.run(['node', 'bin/hb.mjs', 'projects', 'list'], cwd=ROOT, env=env, capture_output=True, text=True)
     assert r.returncode == 3 and not json.loads(r.stderr)['ok']
+
+def test_opaque_key_scope_and_rotation(lab):
+    c, p, q = lab['c'], lab['p'], lab['q']
+    base = '/api/projects/' + p['id']
+    keys = c.get(base + '/keys').json()
+    auth = {'apikey': keys['secret_key'], 'Authorization': 'Bearer ' + keys['secret_key']}
+    with httpx.Client(timeout=15, trust_env=False) as app:
+        assert app.get(p['url'] + '/rest/v1/notes', headers=auth).status_code == 200
+        assert app.get(q['url'] + '/rest/v1/', headers=auth).status_code == 401
+        assert app.get(p['url'] + '/rest/v1/notes', headers={'Authorization': auth['Authorization']}).status_code == 401
+        assert app.get(p['url'] + '/rest/v1/notes', headers=auth | {'User-Agent': 'Mozilla/5.0'}).status_code == 401
+        rotated = c.post(base + '/keys/rotate/secret')
+        assert rotated.status_code == 200
+        assert app.get(p['url'] + '/rest/v1/notes', headers=auth).status_code == 401
+        new_key = rotated.json()['secret_key']
+        assert app.get(p['url'] + '/rest/v1/notes', headers={'apikey': new_key}).status_code == 200
+
+
+def test_oauth_authorize_uses_project_callback(lab):
+    from urllib.parse import parse_qs, urlsplit
+
+    c, p = lab['c'], lab['p']
+    base = '/api/projects/' + p['id']
+    settings = c.get(base + '/auth').json()
+    hosts = {'github': 'github.com', 'google': 'accounts.google.com', 'apple': 'appleid.apple.com'}
+    settings['providers'] = {provider: {'enabled': True, 'client_id': 'local-test-id', 'secret': 'placeholder'} for provider in hosts}
+    assert c.put(base + '/auth', json=settings).status_code == 200
+    with httpx.Client(timeout=15, follow_redirects=False, trust_env=False) as app:
+        for provider, host in hosts.items():
+            result = app.get(p['url'] + '/auth/v1/authorize', params={'provider': provider})
+            assert result.status_code in (302, 303)
+            redirect = urlsplit(result.headers['location'])
+            assert redirect.hostname == host
+            assert parse_qs(redirect.query)['redirect_uri'] == [p['url'] + '/auth/v1/callback']

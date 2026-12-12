@@ -1,12 +1,14 @@
 # HarborBase
 
-面向独立开发者和 AI 智能体的开源自托管后端平台。提供组织、多项目 Dashboard、PostgreSQL、自动 REST API、项目独立认证、容器函数和数据库快照恢复。
+面向独立开发者和 AI 智能体的开源自托管后端平台。提供多项目 Dashboard、PostgreSQL、自动 REST API、项目独立认证、容器函数、文件存储、实时订阅和数据库快照恢复。
 
 当前版本：**0.1.0，本地预览**。自研管理平台复用 Supabase Auth、PostgREST 和 Supabase Edge Runtime。它是对开源组件的组合与管理能力扩展，尚未完整 fork Supabase Studio，也不宣称与 Supabase 全部功能兼容。
 
 ## 文档
 
 [快速开始](docs/quickstart.md) · [基础教程](docs/tutorial.md) · [架构设计](docs/architecture.md) · [CLI](docs/cli.md) · [部署](docs/deployment.md) · [运维](docs/operations.md) · [贡献指南](CONTRIBUTING.md) · [English](README.en.md)
+
+[Supabase SDK 兼容性实测](docs/supabase-compatibility.md) · [API 密钥、R2 和 Realtime 配置](docs/supabase-services.md)
 
 ![HarborBase Dashboard](docs/dashboard.png)
 
@@ -44,6 +46,7 @@ Dashboard 从空白平台开始：创建组织 → 创建项目 → 创建数据
 | 平台权限 | 管理员 Dashboard 登录；具名令牌，viewer / developer / admin |
 | 智能体 CLI | JSON 输出、稳定退出码、命令 schema、无交互、有限期受限令牌 |
 | 函数 | TypeScript / Deno；独立受限容器；项目 JWT 验证 |
+| 文件与实时 | 可按项目启用 Supabase Storage 和 Realtime，文件后端支持本地卷或 Cloudflare R2 配置 |
 | 数据库运维 | 加密 pg_dump 快照、校验、恢复前自动备份、数据库重建恢复 |
 | 审计 | 管理操作记录；不记录 SQL 正文、令牌和第三方秘密 |
 
@@ -102,7 +105,7 @@ CLI 支持 Codex、Claude Code 等能够执行命令的智能体。`schema` 可�
 /functions/v1/hello
 ```
 
-可通过 `supabase-js` 的 `createClient(projectUrl, anonKey)` 尝试认证和 REST 接口；目前只验证原生 HTTP 路径，SDK 全量兼容性尚未验证。`service_role` 密钥可绕过 RLS，只可保存在可信服务端。
+用 `supabase-js` 的 `createClient(projectUrl, publishableKey)` 连接项目。SDK 对照用例已覆盖 Auth、REST、Functions、Storage、Realtime 和新版密钥。`secret_key` 和旧 `service_role` 可绕过 RLS，只可保存在可信服务端。具体版本与实测边界见 [Supabase 兼容性实测](docs/supabase-compatibility.md)。
 
 ## 配置第三方登录
 
@@ -149,7 +152,7 @@ docker compose --profile container up -d --build
 - 快照使用安装加密密钥加密并计算 SHA-256。
 - 恢复需要 admin 权限和匹配的项目 ID，先创建 `before-restore` 快照，再暂停 Auth / REST、重建数据库、恢复快照并启动服务。
 - 恢复过程中有短暂停机；恢复失败时项目标记为 error，可用恢复前快照重试。
-- 函数代码、OAuth / SMTP 配置、组织成员不随数据库快照回滚。
+- 函数代码、文件内容、OAuth / SMTP 配置和组织成员不随数据库快照回滚。Storage 数据卷或 R2 对象需要独立备份。
 - 恢复不会使所有旧 JWT 立即失效，涉及敏感会话撤销时仍需相应设计。
 - 本地快照不防主机损坏，需另行异机复制；当前无内置定时备份、保留策略、WAL 归档或 PITR。
 
@@ -166,7 +169,7 @@ npm run check
 
 ## 下一阶段
 
-容量压测与空闲服务休眠、连接池、队列与异步部署任务、幂等创建与失败回收、多人 Dashboard 登录、MCP 服务、定时与异机备份、PITR、完整 Storage / Realtime、项目删除与资源回收、函数版本回滚、SDK 兼容测试。
+容量压测、服务休眠、连接池、异步部署、多人 Dashboard 登录、MCP、异机备份、PITR、Storage 高级上传、Realtime 私有频道、项目资源回收、函数版本回滚及真实应用迁移。
 
 ## 开源
 

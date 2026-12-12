@@ -1,5 +1,13 @@
 # 更新记录
 
+## 未发布
+
+- 对齐 REST 的 HEAD、计数、跨域预检和项目自定义 schema。
+- 处理 Edge Functions 子路由、请求及响应头、项目环境变量与可配置鉴权。
+- 支持可轮换的新版发布 / 服务端密钥，验证邮箱确认、Magic Link 与密码重设。
+- 按项目启用 Supabase Storage 与 Realtime，增加 Cloudflare R2 配置及 PostgreSQL 16 的逻辑复制镜像。
+- 增加可复现的 Supabase SDK 对照测试，覆盖 28 项本地验收用例。
+
 ## 0.1.0 — 2026-12-05
 
 ### 初始预览
